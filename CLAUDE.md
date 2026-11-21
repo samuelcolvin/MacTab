@@ -4,8 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-MacTab is a minimal, free Alt-Tab window switcher for macOS, written in Objective-C
-(ARC). It replaces macOS's ⌘Tab: hold ⌘ and tap Tab to cycle windows **on the
+MacTab is a minimal, free Alt-Tab window switcher for macOS: a Rust binary whose
+app logic currently lives in Objective-C (ARC) under `src/native/`, being moved
+into Rust step by step (the same split as `../nextcall`: Rust owns logic, ObjC
+exposes plain C functions for OS interaction). It replaces macOS's ⌘Tab: hold ⌘ and tap Tab to cycle windows **on the
 current Space only** (⌘⇧Tab reverses, Esc cancels). It is a background agent app
 (`LSUIElement`, no Dock icon) with a menu-bar item. Only Accessibility permission
 is required — no Screen Recording, no thumbnails. It also maps a three-finger
@@ -13,7 +15,9 @@ trackpad click/tap in Chrome to a middle click (`MiddleClickController`).
 
 ## Build & run
 
-There is **no Xcode project** — the build is a `Makefile` driving `clang` directly.
+There is **no Xcode project**. The `Makefile` runs `cargo build --release`; `build.rs`
+compiles every `src/native/*.m` with the `cc` crate and links the frameworks, then
+the Makefile copies `target/release/mactab` into the bundle as `MacTab` and signs it.
 
 ```sh
 make cert     # once per machine: self-signed signing identity in the login keychain
@@ -22,6 +26,7 @@ make logs     # build + run in foreground so NSLog prints to the terminal (Ctrl-
 make run      # build + launch via `open`
 make install  # copy to /Applications (override PREFIX=~/Applications)
 make startup-install    # install + register a login LaunchAgent
+make lint     # cargo fmt + clippy (pedantic, -D warnings)
 make clean
 ```
 
@@ -32,11 +37,15 @@ verification is manual (run it and exercise ⌘Tab).
 
 The Command Line Tools SDK has been broken on some machines, so the `Makefile`
 uses Xcode's SDK (`/Applications/Xcode.app/.../MacOSX.sdk`) when it exists and
-falls back to `xcrun --show-sdk-path` otherwise.
+falls back to `xcrun --show-sdk-path` otherwise, exported as `SDKROOT` (honoured by
+both rustc and `cc`). The deployment target (12.0) is pinned in `.cargo/config.toml`
+and must match `LSMinimumSystemVersion` in `Info.plist`.
 
 ## Architecture
 
-Startup flow: `main.m` (accessory `NSApplication`) → `AppDelegate` → `SwitcherController`.
+Startup flow: `src/main.rs` → `mactab_run()` in `src/native/app.m` (accessory
+`NSApplication`) → `AppDelegate` → `SwitcherController`. All `.m`/`.h` files below
+live in `src/native/`.
 
 - **`AppDelegate.m`** — builds the menu-bar `NSStatusItem` and gates event-tap
   creation on Accessibility trust (`startWhenTrusted`). It polls `AXIsProcessTrusted()`
@@ -110,7 +119,8 @@ Startup flow: `main.m` (accessory `NSApplication`) → `AppDelegate` → `Switch
 - **ARC is on**, but CoreFoundation/CoreGraphics objects (`CFArrayRef`,
   `AXUIElementRef`, `CGEventRef`, `CFMachPortRef`) are **not** ARC-managed — release
   them manually with `CFRelease`, matching the existing code.
-- Adding a source file needs no Makefile edit — it globs `src/*.m`.
+- Adding an ObjC source file needs no build edit — `build.rs` globs `src/native/*.m`.
+  A new framework must be added to the link list in `build.rs`.
 - **Signing:** with the self-signed "MacTab Local Signing" identity (`make cert`,
   `make-cert.sh`) and identifier `dev.pydantic.mactab`, so the designated
   requirement — and the TCC grant — is stable across rebuilds. If the identity is

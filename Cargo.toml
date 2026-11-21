@@ -1,0 +1,14 @@
+[package]
+name = "mactab"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+# Compiles the Objective-C in src/native/ (see build.rs).
+cc = "1"
+
+[lints.clippy]
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "warn"
+pedantic = { level = "warn", priority = -1 }
+doc_markdown = "allow"

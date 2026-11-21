@@ -5,9 +5,11 @@ BIN      := $(BUILD)/$(BUNDLE)/Contents/MacOS/$(APP_NAME)
 
 # Prefer Xcode's SDK (the Command Line Tools SDK has been broken on some
 # machines); fall back to whatever xcrun reports when Xcode isn't installed.
+# Exported as SDKROOT, which both rustc and cc (in build.rs) honour.
 SDK := $(shell ls -d /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk 2>/dev/null || xcrun --show-sdk-path)
+export SDKROOT := $(SDK)
 
-SOURCES := $(wildcard src/*.m)
+SOURCES := $(wildcard src/*.rs src/native/*.m src/native/*.h) Cargo.toml Cargo.lock build.rs
 
 # Where `make install` puts the app. Override with `make install PREFIX=~/Applications`.
 PREFIX := /Applications
@@ -22,22 +24,14 @@ GUI_DOMAIN   := gui/$(shell id -u)
 # without it we fall back to ad-hoc signing, which loses the grant each build.
 SIGN_ID := MacTab Local Signing
 
-FRAMEWORKS := -framework Cocoa \
-              -framework ApplicationServices \
-              -framework Carbon \
-              -framework CoreGraphics \
-              -framework IOKit
-
-CFLAGS := -fobjc-arc -fmodules -Wall -Wno-deprecated-declarations \
-          -mmacosx-version-min=12.0 -isysroot $(SDK) -Isrc
-
-.PHONY: all cert clean run sign install uninstall logs stream-logs startup-install startup-uninstall
+.PHONY: all cert clean run sign install uninstall logs stream-logs startup-install startup-uninstall lint
 
 all: $(BUNDLE)
 
 $(BUNDLE): $(SOURCES) Info.plist
 	@mkdir -p $(BUILD)/$(BUNDLE)/Contents/MacOS
-	clang $(CFLAGS) $(FRAMEWORKS) $(SOURCES) -o $(BIN)
+	cargo build --release
+	cp target/release/mactab $(BIN)
 	cp Info.plist $(BUILD)/$(BUNDLE)/Contents/Info.plist
 	@if security find-certificate -c "$(SIGN_ID)" >/dev/null 2>&1; then \
 		codesign --force --deep --sign "$(SIGN_ID)" --identifier $(BUNDLE_ID) $(BUILD)/$(BUNDLE); \
@@ -92,5 +86,10 @@ startup-uninstall:
 	@rm -f $(LAUNCH_AGENT)
 	@echo "MacTab removed from login items."
 
+lint:
+	cargo fmt
+	cargo clippy -- -D warnings
+
 clean:
 	rm -rf $(BUILD)
+	cargo clean

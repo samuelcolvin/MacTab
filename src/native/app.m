@@ -1,7 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import "AppDelegate.h"
 
-int main(int argc, const char *argv[]) {
+// Entry point called from Rust's main (src/main.rs). Must run on the main
+// thread; never returns — "Quit MacTab" terminates the process.
+void mactab_run(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         // Accessory app: no Dock icon, no menu bar — it just lives in the
@@ -11,5 +13,4 @@ int main(int argc, const char *argv[]) {
         app.delegate = delegate;
         [app run];
     }
-    return 0;
 }
