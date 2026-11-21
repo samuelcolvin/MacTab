@@ -41,7 +41,7 @@ Startup flow: `main.m` (accessory `NSApplication`) → `AppDelegate` → `Switch
 - **`AppDelegate.m`** — builds the menu-bar `NSStatusItem` and gates event-tap
   creation on Accessibility trust (`startWhenTrusted`). It polls `AXIsProcessTrusted()`
   every second and only calls `SwitcherController -start` (and
-  `MiddleClickController -start`) once trusted. **This
+  `MiddleClickController` / `KeymapController -start`) once trusted. **This
   ordering is deliberate and load-bearing:** creating the active keyboard tap while
   *already* Accessibility-trusted means macOS authorizes it under Accessibility
   alone and does not also prompt for Input Monitoring. Creating the tap eagerly
@@ -89,6 +89,17 @@ Startup flow: `main.m` (accessory `NSApplication`) → `AppDelegate` → `Switch
   centroid movement) and a middle click is posted via `CGEventPost`. A real
   click during the touch suppresses the tap. Re-registers devices on wake and
   on `AppleMultitouchDevice` arrival. `MACTAB_DEBUG=1` logs finger counts.
+
+- **`KeymapController.m`** — global hotkeys → shell commands, read from
+  `~/.config/mactab/config.toml` (`$XDG_CONFIG_HOME` respected) as `[[keymap]]`
+  entries with `key = "cmd+f13"`, `command = "..."` and optional
+  `exclude_apps = ["bundle.id" or "App Name", ...]` (key passes through when
+  one is frontmost). Parsed by `MiniTOML.m`,
+  a deliberately small TOML subset (no dependencies). Its own active keyboard
+  tap swallows matched key-downs and their key-ups; modifier matching ignores
+  the fn/numpad bits macOS sets on F-keys. Commands run via `$SHELL -l -c` so
+  the user's PATH applies under launchd. Reloaded from the menu ("Reload
+  Config"); a parse error keeps the previous bindings.
 
 - **`SwitcherPanel.m`** — the overlay: a non-activating, never-key `NSPanel`
   (`canBecomeKeyWindow` returns NO so it never steals focus from the app being

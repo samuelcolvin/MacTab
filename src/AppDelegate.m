@@ -1,10 +1,13 @@
 #import "AppDelegate.h"
+#import "KeymapController.h"
 #import "MiddleClickController.h"
 #import "SwitcherController.h"
 
 @interface AppDelegate ()
 @property(nonatomic, strong) SwitcherController *switcher;
 @property(nonatomic, strong) MiddleClickController *middleClick;
+@property(nonatomic, strong) KeymapController *keymap;
+@property(nonatomic, strong) NSMenuItem *keymapStatus;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, assign) BOOL didPromptAccessibility;
 @property(nonatomic, assign) BOOL didStart;
@@ -16,6 +19,7 @@
     [self setupStatusItem];
     self.switcher = [SwitcherController new];
     self.middleClick = [MiddleClickController new];
+    self.keymap = [KeymapController new];
     [self startWhenTrusted];
 }
 
@@ -30,6 +34,8 @@
         self.didStart = YES;
         [self.switcher start];
         [self.middleClick start];
+        [self.keymap start];
+        [self updateKeymapStatus];
         return;
     }
 
@@ -63,6 +69,19 @@
     clickHint.enabled = NO;
     [menu addItem:clickHint];
     [menu addItem:[NSMenuItem separatorItem]];
+    self.keymapStatus = [[NSMenuItem alloc] initWithTitle:@"Key bindings: not started"
+                                                   action:nil keyEquivalent:@""];
+    self.keymapStatus.enabled = NO;
+    [menu addItem:self.keymapStatus];
+    NSMenuItem *reload = [[NSMenuItem alloc]
+        initWithTitle:@"Reload Config" action:@selector(reloadConfig:) keyEquivalent:@"r"];
+    reload.target = self;
+    [menu addItem:reload];
+    NSMenuItem *openConfig = [[NSMenuItem alloc]
+        initWithTitle:@"Open Config File" action:@selector(openConfig:) keyEquivalent:@""];
+    openConfig.target = self;
+    [menu addItem:openConfig];
+    [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *github = [[NSMenuItem alloc]
         initWithTitle:@"View at github.com/samuelcolvin/MacTab" action:@selector(openGitHub:) keyEquivalent:@""];
     github.target = self;
@@ -72,6 +91,29 @@
                     action:@selector(terminate:)
              keyEquivalent:@"q"];
     self.statusItem.menu = menu;
+}
+
+- (void)updateKeymapStatus {
+    KeymapController *k = self.keymap;
+    NSString *title = k.lastError
+        ? [NSString stringWithFormat:@"Config error: %@", k.lastError]
+        : [NSString stringWithFormat:@"Key bindings: %lu", (unsigned long)k.bindingCount];
+    self.keymapStatus.title = title;
+    self.keymapStatus.toolTip = k.configPath;
+}
+
+- (void)reloadConfig:(id)sender {
+    [self.keymap reload];
+    [self updateKeymapStatus];
+}
+
+- (void)openConfig:(id)sender {
+    [self.keymap createExampleConfigIfMissing];
+    // -t: open in the default text editor rather than whatever claims .toml.
+    [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/usr/bin/open"]
+                                arguments:@[@"-t", self.keymap.configPath]
+                                    error:nil
+                       terminationHandler:nil];
 }
 
 - (void)openGitHub:(id)sender {
