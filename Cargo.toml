@@ -3,6 +3,10 @@ name = "mactab"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
 [build-dependencies]
 # Compiles the Objective-C in src/native/ (see build.rs).
 cc = "1"

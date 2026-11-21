@@ -24,7 +24,7 @@ GUI_DOMAIN   := gui/$(shell id -u)
 # without it we fall back to ad-hoc signing, which loses the grant each build.
 SIGN_ID := MacTab Local Signing
 
-.PHONY: all cert clean run sign install uninstall logs stream-logs startup-install startup-uninstall lint
+.PHONY: all cert clean run sign install uninstall logs stream-logs startup-install startup-uninstall lint test
 
 all: $(BUNDLE)
 
@@ -85,6 +85,9 @@ startup-uninstall:
 	@launchctl bootout $(GUI_DOMAIN)/$(BUNDLE_ID) 2>/dev/null || true
 	@rm -f $(LAUNCH_AGENT)
 	@echo "MacTab removed from login items."
+
+test:
+	cargo test
 
 lint:
 	cargo fmt

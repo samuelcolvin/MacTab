@@ -1,6 +1,7 @@
 # MacTab
 
-A minimal, free, open Alt-Tab replacement for macOS, written in Objective-C.
+A minimal, free, open Alt-Tab replacement for macOS, written in Rust with a thin
+Objective-C layer for the macOS APIs.
 
 Behaviour (per your requirements):
 
@@ -15,6 +16,9 @@ Behaviour (per your requirements):
 It also turns a **three-finger trackpad click or tap in Chrome into a middle
 click**: on a link it opens a new background tab, on a tab it closes it. Clicks
 in other apps, and with other finger counts, are passed through unchanged.
+
+And it runs **shell commands from global hotkeys** defined in a TOML config
+(see [Key bindings](#key-bindings)).
 
 No "Pro" nag, no Screen Recording permission (no thumbnails). Only Accessibility
 permission is required.
@@ -46,7 +50,9 @@ The app is an agent (no Dock icon); quit it from its **menu-bar icon**
 | `make uninstall`         | Remove the app and its login item.                                                  |
 | `make startup-install`   | Install, then register a LaunchAgent so MacTab starts at login.                     |
 | `make startup-uninstall` | Remove the login item only.                                                         |
-| `make clean`             | Delete `build/`.                                                                    |
+| `make test`              | Run the unit tests (`cargo test`).                                                  |
+| `make lint`              | `cargo fmt` + `cargo clippy` (pedantic, warnings are errors).                       |
+| `make clean`             | Delete `build/` and cargo's `target/`.                                              |
 
 ### Launch at login
 
@@ -70,6 +76,38 @@ survives rebuilds. Without it `make` falls back to ad-hoc signing with a
 warning; ad-hoc signatures are tied to the binary's hash, so every build looks
 like a new app and needs `tccutil reset Accessibility dev.pydantic.mactab` and
 a re-grant.
+
+## Key bindings
+
+Global hotkeys are read from `~/.config/mactab/config.toml`
+(`$XDG_CONFIG_HOME/mactab/config.toml` if set). Menu-bar icon → **Open Config
+File** creates an example; **Reload Config** (⌘R) applies edits.
+
+```toml
+[[keymap]]
+key = "f13"
+command = "open -na Ghostty"
+
+[[keymap]]
+key = "f14"
+command = "open -na Ghostty --args -e ssh my-server"
+
+# Left alone in Ghostty, which binds § itself.
+[[keymap]]
+key = "section"
+command = "open -na Ghostty"
+exclude_apps = ["com.mitchellh.ghostty"]
+```
+
+- `key`: optional modifiers (`cmd`, `shift`, `ctrl`, `alt`) and a key name joined
+  with `+` — e.g. `"f13"`, `"cmd+shift+t"`, `"ctrl+alt+space"`. Key names are
+  `a`–`z`, `0`–`9`, `f1`–`f20`, `space`, `tab`, `return`, `escape`, `delete`,
+  arrows, `home`/`end`/`pageup`/`pagedown`, `section` (`§`) and punctuation.
+- `command`: run with your login shell (`$SHELL -l -c`), so your PATH applies.
+- `exclude_apps`: bundle IDs or app names where the key passes through untouched.
+
+A bound key is swallowed, so the frontmost app never sees it. If the config has
+an error, the menu shows it and the previous bindings stay active.
 
 ## Three-finger middle click
 
