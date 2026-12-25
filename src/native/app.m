@@ -13,7 +13,18 @@ MacTabCallbacks gCallbacks;
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     [self setupStatusItem];
+    [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserver:self
+           selector:@selector(appActivated:)
+               name:NSWorkspaceDidActivateApplicationNotification
+             object:nil];
     gCallbacks.did_finish_launching();
+}
+
+- (void)appActivated:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    gCallbacks.app_activated(app.bundleIdentifier.UTF8String ?: "",
+                             app.localizedName.UTF8String ?: "");
 }
 
 - (void)setupStatusItem {

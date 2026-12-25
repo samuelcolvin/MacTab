@@ -2,58 +2,20 @@
 
 #import "internal.h"
 
-// Both taps are active session taps on the main run loop, so their callbacks
-// (and hence the Rust handlers) always run on the main thread. Returning NULL
-// swallows an event — swallowing the ⌘Tab keyDown is what keeps macOS's native
-// switcher from appearing.
+// An active session tap on the main run loop, so its callback (and hence the
+// Rust handler) always runs on the main thread. It exists only while Rust wants
+// it: macOS reports any app holding a tap as accessing the mouse.
 
-static CFMachPortRef gKeyTap, gMouseTap;
-
-static bool InstallTap(CFMachPortRef *slot, CGEventMask mask, CGEventTapCallBack callback) {
-    *slot = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
-                             kCGEventTapOptionDefault,  // active: may consume
-                             mask, callback, NULL);
-    if (!*slot) return false;
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, *slot, 0);
-    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-    CFRelease(source);
-    CGEventTapEnable(*slot, true);
-    return true;
-}
-
-static CGEventRef KeyTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
-                                 void *refcon) {
-    MacTabKeyEvent ev = {0};
-    switch (type) {
-        case kCGEventTapDisabledByTimeout:
-        case kCGEventTapDisabledByUserInput:
-            // The system disables a tap whose callback runs too long — turn it
-            // straight back on.
-            if (gKeyTap) CGEventTapEnable(gKeyTap, true);
-            return event;
-        case kCGEventKeyDown: ev.kind = MacTabKeyDown; break;
-        case kCGEventKeyUp: ev.kind = MacTabKeyUp; break;
-        case kCGEventFlagsChanged: ev.kind = MacTabFlagsChanged; break;
-        default: return event;
-    }
-    ev.keycode = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    ev.flags = CGEventGetFlags(event);
-    ev.autorepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-    return gCallbacks.key_event(&ev) ? NULL : event;
-}
-
-bool mactab_key_tap_start(void) {
-    return InstallTap(&gKeyTap,
-                      CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-                          CGEventMaskBit(kCGEventFlagsChanged),
-                      KeyTapCallback);
-}
+static CFMachPortRef gMouseTap;
+static CFRunLoopSourceRef gMouseSource;
 
 static CGEventRef MouseTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
                                    void *refcon) {
     MacTabMouseKind kind;
     CGEventType middle;
     switch (type) {
+        // The system disables a tap whose callback runs too long — turn it
+        // straight back on.
         case kCGEventTapDisabledByTimeout:
         case kCGEventTapDisabledByUserInput:
             if (gMouseTap) CGEventTapEnable(gMouseTap, true);
@@ -71,10 +33,29 @@ static CGEventRef MouseTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 bool mactab_mouse_tap_start(void) {
-    return InstallTap(&gMouseTap,
-                      CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) |
-                          CGEventMaskBit(kCGEventLeftMouseDragged),
-                      MouseTapCallback);
+    if (gMouseTap) return true;
+    gMouseTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+                                 kCGEventTapOptionDefault,  // active: may rewrite
+                                 CGEventMaskBit(kCGEventLeftMouseDown) |
+                                     CGEventMaskBit(kCGEventLeftMouseUp) |
+                                     CGEventMaskBit(kCGEventLeftMouseDragged),
+                                 MouseTapCallback, NULL);
+    if (!gMouseTap) return false;
+    gMouseSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gMouseTap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), gMouseSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(gMouseTap, true);
+    return true;
+}
+
+void mactab_mouse_tap_stop(void) {
+    if (!gMouseTap) return;
+    CGEventTapEnable(gMouseTap, false);
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), gMouseSource, kCFRunLoopCommonModes);
+    CFMachPortInvalidate(gMouseTap);
+    CFRelease(gMouseSource);
+    CFRelease(gMouseTap);
+    gMouseSource = NULL;
+    gMouseTap = NULL;
 }
 
 void mactab_post_middle_click(void) {

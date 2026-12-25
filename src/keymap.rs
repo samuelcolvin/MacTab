@@ -5,12 +5,7 @@ use std::process::{Command, Stdio};
 use std::{env, thread};
 
 use crate::config::KeymapEntry;
-use crate::native::{KeyEvent, KeyKind, flags};
-
-/// Only these modifiers take part in matching. In particular the fn and
-/// numeric-pad bits are ignored: macOS sets fn on F-key and arrow-key events by
-/// itself, so requiring an exact match would break them.
-const MODIFIER_MASK: u64 = flags::COMMAND | flags::SHIFT | flags::CONTROL | flags::ALTERNATE;
+use crate::native::flags;
 
 /// Key names → `kVK_*` virtual keycodes (generated from Carbon's `Events.h`).
 const KEY_NAMES: &[(&str, u16)] = &[
@@ -109,7 +104,7 @@ pub struct Binding {
     /// As written in the config, for logs.
     pub spec: String,
     pub keycode: u16,
-    /// Subset of [`MODIFIER_MASK`].
+    /// [`flags`] that must be held, exactly.
     pub modifiers: u64,
     pub command: String,
     /// Lowercased bundle IDs / app names where the key passes through untouched.
@@ -162,18 +157,6 @@ pub fn parse_key(spec: &str) -> Result<(u16, u64), String> {
 #[derive(Debug, Default)]
 pub struct Keymap {
     bindings: Vec<Binding>,
-    /// Keycodes whose key-down we swallowed, so the matching key-up is
-    /// swallowed too (even if the modifiers changed in between).
-    swallowed: HashSet<u16>,
-}
-
-/// What to do with a key event.
-#[derive(Debug, PartialEq, Eq)]
-pub enum KeyOutcome<'a> {
-    Pass,
-    Swallow,
-    /// Swallow it and run the binding's command.
-    Run(&'a Binding),
 }
 
 impl Keymap {
@@ -185,48 +168,41 @@ impl Keymap {
         self.bindings.len()
     }
 
-    /// `frontmost` is only called when a binding with `exclude_apps` matches.
-    pub fn handle_key(
-        &mut self,
-        event: &KeyEvent,
-        frontmost: impl FnOnce() -> Option<(String, String)>,
-    ) -> KeyOutcome<'_> {
-        match event.kind {
-            KeyKind::Up if self.swallowed.remove(&event.keycode) => KeyOutcome::Swallow,
-            KeyKind::Down => {
-                let mods = event.flags & MODIFIER_MASK;
-                let mut frontmost = Some(frontmost);
-                let mut app = None;
-                for b in &self.bindings {
-                    if b.keycode != event.keycode || b.modifiers != mods {
-                        continue;
-                    }
-                    if !b.exclude_apps.is_empty() {
-                        if let Some(f) = frontmost.take() {
-                            app = f();
-                        }
-                        if b.excluded_for(app.as_ref()) {
-                            continue;
-                        }
-                    }
-                    self.swallowed.insert(event.keycode);
-                    // Holding the key auto-repeats; swallow those but run only once.
-                    return if event.autorepeat {
-                        KeyOutcome::Swallow
-                    } else {
-                        KeyOutcome::Run(b)
-                    };
-                }
-                KeyOutcome::Pass
-            }
-            _ => KeyOutcome::Pass,
-        }
+    pub fn get(&self, index: usize) -> Option<&Binding> {
+        self.bindings.get(index)
+    }
+
+    /// The bindings that apply while `frontmost` (bundle id, name) is in
+    /// front, with their indexes, in config order.
+    pub fn active<'a>(&'a self, frontmost: Option<&'a (String, String)>) -> impl Iterator<Item = (usize, &'a Binding)> {
+        self.bindings
+            .iter()
+            .enumerate()
+            .filter(move |(_, b)| !b.excluded_for(frontmost))
     }
 }
 
-/// Runs `binding`'s command in the background via the user's login shell
-/// (`-l` picks up PATH from .zprofile etc., which matters when launchd starts
-/// MacTab with a bare environment). Failures are logged.
+/// Variables passed through from MacTab's environment to commands; everything
+/// else is dropped. Commands inherit nothing incidental from however MacTab was
+/// started (e.g. `EDITOR=vim` from a dev shell, which `open` hands on to the
+/// launched app, where it puts zsh into vi mode).
+const PASSED_ENV: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "__CF_USER_TEXT_ENCODING"];
+
+/// The starting `PATH`, as launchd sets it; the login shell extends it.
+const BASE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The environment commands run with: [`PASSED_ENV`] (where set) plus [`BASE_PATH`].
+fn command_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    PASSED_ENV
+        .iter()
+        .filter_map(|&k| lookup(k).map(|v| (k, v)))
+        .chain([("PATH", BASE_PATH.to_owned())])
+        .collect()
+}
+
+/// Runs `binding`'s command in the background via the user's login shell, in a
+/// minimal environment (see [`PASSED_ENV`]); `-l` then sets up PATH etc. from
+/// .zprofile, as for a new terminal. Failures are logged.
 pub fn run(binding: &Binding, log: fn(&str)) {
     let shell = env::var("SHELL")
         .ok()
@@ -234,6 +210,8 @@ pub fn run(binding: &Binding, log: fn(&str)) {
         .unwrap_or_else(|| "/bin/zsh".into());
     let child = Command::new(shell)
         .args(["-l", "-c", &binding.command])
+        .env_clear()
+        .envs(command_env(|k| env::var(k).ok()))
         .current_dir(crate::config::home())
         .stdin(Stdio::null())
         .spawn();
@@ -255,6 +233,23 @@ pub fn run(binding: &Binding, log: fn(&str)) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn command_env_is_minimal() {
+        let env = command_env(|k| match k {
+            "HOME" => Some("/Users/me".into()),
+            "SHELL" => Some("/bin/zsh".into()),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            [
+                ("HOME", "/Users/me".to_owned()),
+                ("SHELL", "/bin/zsh".to_owned()),
+                ("PATH", BASE_PATH.to_owned()),
+            ]
+        );
+    }
+
     fn binding(key: &str, exclude: &[&str]) -> Binding {
         Binding::from_entry(&KeymapEntry {
             key: key.into(),
@@ -264,34 +259,8 @@ mod tests {
         .unwrap()
     }
 
-    fn down(keycode: u16, flags: u64) -> KeyEvent {
-        KeyEvent {
-            kind: KeyKind::Down,
-            keycode,
-            flags,
-            autorepeat: false,
-        }
-    }
-
-    fn up(keycode: u16) -> KeyEvent {
-        KeyEvent {
-            kind: KeyKind::Up,
-            keycode,
-            flags: 0,
-            autorepeat: false,
-        }
-    }
-
-    const FN: u64 = 0x80_0000;
     const F13: u16 = 105;
     const SECTION: u16 = 10;
-
-    fn ran(outcome: &KeyOutcome<'_>) -> Option<String> {
-        match outcome {
-            KeyOutcome::Run(b) => Some(b.command.clone()),
-            _ => None,
-        }
-    }
 
     #[test]
     fn parses_specs() {
@@ -312,69 +281,19 @@ mod tests {
     }
 
     #[test]
-    fn matches_ignoring_fn_and_swallows_key_up() {
-        let mut k = Keymap::default();
-        k.set_bindings(vec![binding("f13", &[])]);
-        assert_eq!(ran(&k.handle_key(&down(F13, FN), || None)).as_deref(), Some("run f13"));
-        assert_eq!(k.handle_key(&up(F13), || None), KeyOutcome::Swallow);
-        assert_eq!(k.handle_key(&up(F13), || None), KeyOutcome::Pass, "only once");
-        assert_eq!(
-            k.handle_key(&down(F13, flags::COMMAND), || None),
-            KeyOutcome::Pass,
-            "modifiers must match"
-        );
-        assert_eq!(k.handle_key(&down(0, 0), || None), KeyOutcome::Pass);
-    }
-
-    #[test]
-    fn autorepeat_is_swallowed_without_running() {
-        let mut k = Keymap::default();
-        k.set_bindings(vec![binding("f13", &[])]);
-        let repeat = KeyEvent {
-            autorepeat: true,
-            ..down(F13, 0)
-        };
-        assert_eq!(k.handle_key(&repeat, || None), KeyOutcome::Swallow);
-    }
-
-    #[test]
     fn exclude_apps_by_bundle_id_or_name() {
         let mut k = Keymap::default();
-        k.set_bindings(vec![binding("section", &["com.mitchellh.ghostty", "Safari"])]);
-        let app = |bundle: &str, name: &str| Some((bundle.to_owned(), name.to_owned()));
-        assert_eq!(
-            k.handle_key(&down(SECTION, 0), || app("com.mitchellh.ghostty", "Ghostty")),
-            KeyOutcome::Pass
-        );
-        assert_eq!(
-            k.handle_key(&up(SECTION), || None),
-            KeyOutcome::Pass,
-            "key-up passes too"
-        );
-        assert_eq!(
-            k.handle_key(&down(SECTION, 0), || app("com.apple.Safari", "safari")),
-            KeyOutcome::Pass
-        );
-        assert!(ran(&k.handle_key(&down(SECTION, 0), || app("com.google.Chrome", "Google Chrome"))).is_some());
-        assert!(
-            ran(&k.handle_key(&down(SECTION, 0), || None)).is_some(),
-            "no frontmost app"
-        );
-    }
-
-    #[test]
-    fn frontmost_only_queried_when_needed() {
-        let mut k = Keymap::default();
-        k.set_bindings(vec![binding("f13", &[])]);
-        let outcome = k.handle_key(&down(F13, 0), || panic!("not needed"));
-        assert!(ran(&outcome).is_some());
-    }
-
-    #[test]
-    fn excluded_binding_falls_through_to_a_later_one() {
-        let mut k = Keymap::default();
-        k.set_bindings(vec![binding("f13", &["Ghostty"]), binding("F13", &[])]);
-        let outcome = k.handle_key(&down(F13, 0), || Some(("x".into(), "Ghostty".into())));
-        assert_eq!(ran(&outcome).as_deref(), Some("run F13"));
+        k.set_bindings(vec![
+            binding("section", &["com.mitchellh.ghostty", "Safari"]),
+            binding("f13", &[]),
+        ]);
+        let active = |bundle: &str, name: &str| -> Vec<usize> {
+            let app = (bundle.to_owned(), name.to_owned());
+            k.active(Some(&app)).map(|(i, _)| i).collect()
+        };
+        assert_eq!(active("com.mitchellh.ghostty", "Ghostty"), [1]);
+        assert_eq!(active("com.apple.Safari", "safari"), [1]);
+        assert_eq!(active("com.google.Chrome", "Google Chrome"), [0, 1]);
+        assert_eq!(k.active(None).count(), 2, "no frontmost app");
     }
 }

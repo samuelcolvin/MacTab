@@ -37,6 +37,19 @@ On first launch macOS will ask for **Accessibility** permission
 The app is an agent (no Dock icon); quit it from its **menu-bar icon**
 (rectangle icon → Quit MacTab, ⌘Q).
 
+### What it can see
+
+- **Keyboard:** only the shortcuts it registers (⌘Tab, ⌘⇧Tab, your key bindings,
+  and ⌘Esc while switching). There is no keyboard event tap, so it never sees
+  other typing.
+- **Mouse:** left clicks and drags, only while Chrome is frontmost.
+- **Other apps:** window titles when the picker opens, and raising the window you
+  choose. This is what needs the Accessibility permission.
+
+macOS's own ⌘Tab is turned off while MacTab runs and restored when it exits. If
+MacTab is force-killed (`kill -9`) it stays off: start MacTab again, and it comes
+back when you quit.
+
 ## make targets
 
 | Target                   | What it does                                                                        |
@@ -103,8 +116,8 @@ exclude_apps = ["com.mitchellh.ghostty"]
   with `+` — e.g. `"f13"`, `"cmd+shift+t"`, `"ctrl+alt+space"`. Key names are
   `a`–`z`, `0`–`9`, `f1`–`f20`, `space`, `tab`, `return`, `escape`, `delete`,
   arrows, `home`/`end`/`pageup`/`pagedown`, `section` (`§`) and punctuation.
-- `command`: run with your login shell (`$SHELL -l -c`), so your PATH applies.
-- `exclude_apps`: bundle IDs or app names where the key passes through untouched.
+- `command`: run with your login shell (`$SHELL -l -c`) in a clean environment, so your PATH applies as in a new terminal.
+- `exclude_apps`: bundle IDs or app names where the key is left alone.
 
 A bound key is swallowed, so the frontmost app never sees it. If the config has
 an error, the menu shows it and the previous bindings stay active.
@@ -116,7 +129,7 @@ an error, the menu shows it and the previous bindings stay active.
   Trackpads. Callbacks are re-registered after sleep and when a trackpad
   connects.
 - A mouse event tap rewrites a left click as a middle click when exactly three
-  fingers are down and Chrome is frontmost.
+  fingers are down. It exists only while Chrome is frontmost.
 - With tap-to-click on, a three-finger *tap* produces no click event at all,
   so taps are detected from the touch data (exactly three fingers, lifted
   within 300 ms, moving less than 4% of the pad) and a middle click is posted

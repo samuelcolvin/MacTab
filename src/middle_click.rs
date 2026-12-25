@@ -3,9 +3,9 @@
 //!
 //! Two inputs are combined:
 //! - multitouch frames (finger count + centroid), on a background thread;
-//! - the mouse tap, which sees every left click on the main thread. If exactly
-//!   three fingers are down and Chrome is frontmost, the click is rewritten in
-//!   place as a middle click.
+//! - the mouse tap, which sees every left click on the main thread, and exists
+//!   only while Chrome is frontmost. If exactly three fingers are down, the
+//!   click is rewritten in place as a middle click.
 //!
 //! With tap-to-click on, a three-finger *tap* generates no click event at all,
 //! so taps are detected from the touch data and a middle click is posted.

@@ -9,26 +9,6 @@ use std::time::Duration;
 
 use crate::windows::RawWindow;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "constructed by the ObjC side"))]
-pub enum KeyKind {
-    Down = 0,
-    Up = 1,
-    FlagsChanged = 2,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct KeyEvent {
-    pub kind: KeyKind,
-    /// `kVK_*` virtual keycode.
-    pub keycode: u16,
-    /// Raw `CGEventFlags`; see [`flags`].
-    pub flags: u64,
-    pub autorepeat: bool,
-}
-
 /// `CGEventFlags` modifier masks.
 pub mod flags {
     pub const SHIFT: u64 = 0x2_0000;
@@ -58,7 +38,8 @@ pub enum MouseAction {
 #[repr(C)]
 pub struct Callbacks {
     pub did_finish_launching: extern "C" fn(),
-    pub key_event: extern "C" fn(event: *const KeyEvent) -> bool,
+    pub hotkey: extern "C" fn(id: u32, pressed: bool),
+    pub app_activated: extern "C" fn(bundle_id: *const c_char, name: *const c_char),
     pub mouse_event: extern "C" fn(kind: MouseKind) -> MouseAction,
     pub touch_frame: extern "C" fn(fingers: c_int, cx: f32, cy: f32, timestamp: f64),
     pub touch_reset: extern "C" fn(),
@@ -95,8 +76,13 @@ unsafe extern "C" {
     fn mactab_after(seconds: f64, f: extern "C" fn(*mut c_void), ctx: *mut c_void);
     fn mactab_frontmost_app(sink: extern "C" fn(*mut c_void, *const c_char, *const c_char), ctx: *mut c_void);
     fn mactab_tray_set_keymap_status(title: *const c_char, tooltip: *const c_char);
-    fn mactab_key_tap_start() -> bool;
+    fn mactab_hotkey_register(id: u32, keycode: u16, flags: u64) -> bool;
+    fn mactab_hotkey_unregister(id: u32);
+    fn mactab_command_down() -> bool;
+    fn mactab_key_repeat(delay: *mut f64, interval: *mut f64);
+    fn mactab_native_switcher_disable();
     fn mactab_mouse_tap_start() -> bool;
+    fn mactab_mouse_tap_stop();
     fn mactab_post_middle_click();
     fn mactab_multitouch_start() -> c_int;
     fn mactab_list_windows(sink: extern "C" fn(*mut c_void, *const NativeWindow), ctx: *mut c_void);
@@ -118,7 +104,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `ptr` must be null or a valid NUL-terminated string for the call.
-unsafe fn string_from(ptr: *const c_char) -> String {
+pub unsafe fn string_from(ptr: *const c_char) -> String {
     if ptr.is_null() {
         String::new()
     } else {
@@ -182,16 +168,53 @@ pub fn tray_set_keymap_status(title: &str, tooltip: &str) {
     unsafe { mactab_tray_set_keymap_status(title.as_ptr(), tooltip.as_ptr()) }
 }
 
-/// Creates the keyboard tap. Only call once Accessibility-trusted.
-pub fn key_tap_start() -> bool {
+/// Registers a global hotkey; presses arrive at `Callbacks::hotkey` with `id`.
+pub fn hotkey_register(id: u32, keycode: u16, flags: u64) -> bool {
     // SAFETY: no pointers involved.
-    unsafe { mactab_key_tap_start() }
+    unsafe { mactab_hotkey_register(id, keycode, flags) }
+}
+
+pub fn hotkey_unregister(id: u32) {
+    // SAFETY: no pointers involved.
+    unsafe { mactab_hotkey_unregister(id) }
+}
+
+/// Whether ⌘ is held right now.
+pub fn command_down() -> bool {
+    // SAFETY: no pointers involved.
+    unsafe { mactab_command_down() }
+}
+
+/// The user's key-repeat (delay, interval), or `None` when repeat is off
+/// (macOS then reports an enormous delay).
+pub fn key_repeat() -> Option<(Duration, Duration)> {
+    const MAX_SECS: f64 = 10.0;
+    let (mut delay, mut interval) = (0.0, 0.0);
+    // SAFETY: both pointers are valid for the call.
+    unsafe { mactab_key_repeat(&raw mut delay, &raw mut interval) }
+    let duration = |secs: f64| {
+        (secs > 0.0 && secs < MAX_SECS)
+            .then(|| Duration::try_from_secs_f64(secs).ok())
+            .flatten()
+    };
+    Some((duration(delay)?, duration(interval)?))
+}
+
+/// Turns off macOS's own ⌘Tab until MacTab exits.
+pub fn native_switcher_disable() {
+    // SAFETY: no pointers involved.
+    unsafe { mactab_native_switcher_disable() }
 }
 
 /// Creates the mouse tap. Only call once Accessibility-trusted.
 pub fn mouse_tap_start() -> bool {
     // SAFETY: no pointers involved.
     unsafe { mactab_mouse_tap_start() }
+}
+
+pub fn mouse_tap_stop() {
+    // SAFETY: no pointers involved.
+    unsafe { mactab_mouse_tap_stop() }
 }
 
 pub fn post_middle_click() {

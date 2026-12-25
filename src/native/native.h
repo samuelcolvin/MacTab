@@ -2,7 +2,7 @@
 //
 // The ObjC side only talks to the OS — AppKit, CoreGraphics event taps,
 // Accessibility, MultitouchSupport — and hands Rust plain data. All decisions
-// (what to swallow, what to switch to, what a key binding does) are made in
+// (which hotkeys to register, what to switch to, what a key binding does) are made in
 // Rust. src/native.rs mirrors every declaration here; keep the two in sync.
 //
 // Threading: everything runs on the main thread except the `touch_frame`
@@ -20,19 +20,6 @@
 // ---- callbacks into Rust ---------------------------------------------------
 
 typedef enum {
-    MacTabKeyDown = 0,
-    MacTabKeyUp = 1,
-    MacTabFlagsChanged = 2,
-} MacTabKeyKind;
-
-typedef struct {
-    MacTabKeyKind kind;
-    uint16_t keycode;  // kVK_* virtual keycode
-    uint64_t flags;    // raw CGEventFlags
-    bool autorepeat;
-} MacTabKeyEvent;
-
-typedef enum {
     MacTabMouseLeftDown = 0,
     MacTabMouseLeftDragged = 1,
     MacTabMouseLeftUp = 2,
@@ -46,8 +33,10 @@ typedef enum {
 typedef struct {
     // Main thread, once, after the menu-bar item exists.
     void (*did_finish_launching)(void);
-    // Main thread, from the keyboard tap. Return true to swallow the event.
-    bool (*key_event)(const MacTabKeyEvent *event);
+    // Main thread: a registered hotkey went down or up. No auto-repeat.
+    void (*hotkey)(uint32_t hotkey_id, bool pressed);
+    // Main thread: another app became frontmost. Either string may be empty.
+    void (*app_activated)(const char *bundle_id, const char *name);
     // Main thread, from the mouse tap.
     MacTabMouseAction (*mouse_event)(MacTabMouseKind kind);
     // BACKGROUND thread: a multitouch frame. `cx`/`cy` is the centroid of the
@@ -83,15 +72,30 @@ void mactab_frontmost_app(void (*sink)(void *ctx, const char *bundle_id, const c
 // Updates the key-bindings status line in the menu-bar menu.
 void mactab_tray_set_keymap_status(const char *title, const char *tooltip);
 
-// ---- event taps (taps.m) ---------------------------------------------------
-// Create the active session taps. Only call once Accessibility-trusted: a tap
-// created by an already-trusted process is authorized by Accessibility alone,
-// with no extra Input Monitoring prompt. Return false if creation failed.
+// ---- hotkeys (hotkeys.m) ---------------------------------------------------
 
-// keyDown / keyUp / flagsChanged → callbacks.key_event.
-bool mactab_key_tap_start(void);
-// left mouse down / dragged / up → callbacks.mouse_event.
+// Registers a global hotkey → callbacks.hotkey(hotkey_id, …). `keycode` is a
+// kVK_* virtual keycode, `flags` the CGEventFlags modifiers, matched exactly.
+// The key is swallowed while registered. Needs no permission.
+bool mactab_hotkey_register(uint32_t hotkey_id, uint16_t keycode, uint64_t flags);
+// Does nothing if `hotkey_id` isn't registered.
+void mactab_hotkey_unregister(uint32_t hotkey_id);
+// Whether ⌘ is held right now.
+bool mactab_command_down(void);
+// The user's key-repeat settings, in seconds.
+void mactab_key_repeat(double *delay, double *interval);
+// Turns off macOS's own ⌘Tab and ⌘⇧Tab, restoring them when MacTab exits.
+void mactab_native_switcher_disable(void);
+
+// ---- mouse tap (taps.m) ----------------------------------------------------
+
+// Creates the active session tap: left mouse down / dragged / up →
+// callbacks.mouse_event. Only call once Accessibility-trusted: a tap created by
+// an already-trusted process is authorized by Accessibility alone, with no
+// extra Input Monitoring prompt. Returns false if creation failed.
 bool mactab_mouse_tap_start(void);
+// Destroys the tap (a merely disabled one still counts as mouse access).
+void mactab_mouse_tap_stop(void);
 // Posts a middle click (down + up) at the cursor.
 void mactab_post_middle_click(void);
 

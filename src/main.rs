@@ -6,6 +6,7 @@
 //! main thread, where the app state lives in a thread-local.
 
 mod config;
+mod hotkeys;
 mod keymap;
 mod middle_click;
 mod native;
@@ -13,14 +14,16 @@ mod switcher;
 mod windows;
 
 use std::cell::RefCell;
+use std::ffi::c_char;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use keymap::{Binding, KeyOutcome, Keymap};
+use hotkeys::{Action, Registry};
+use keymap::{Binding, Keymap};
 use middle_click::{MouseRemap, SHARED};
-use native::{KeyEvent, MouseAction, MouseKind};
+use native::{MouseAction, MouseKind};
 use switcher::{Platform, Switcher};
 use windows::Window;
 
@@ -31,13 +34,76 @@ macro_rules! log {
 /// How often to re-check Accessibility trust until it's granted.
 const TRUST_POLL: Duration = Duration::from_secs(1);
 
+/// How often to check whether ⌘ was released. Hotkeys only report their own
+/// key, so this runs while switching (and only then).
+const COMMAND_POLL: Duration = Duration::from_millis(10);
+
 #[derive(Default)]
 struct App {
     switcher: Switcher,
     keymap: Keymap,
     mouse: MouseRemap,
+    hotkeys: Registry,
+    /// Frontmost app (bundle id, name).
+    frontmost: Option<(String, String)>,
+    mouse_tap: bool,
+    /// Bumped on every Tab press and release, so a stale repeat timer is ignored.
+    tab_press: u64,
     prompted_for_trust: bool,
+    /// Accessibility was granted and we've taken over ⌘Tab.
     started: bool,
+}
+
+impl App {
+    /// Registers the hotkeys that apply now. Call after anything that affects
+    /// them changes: config, frontmost app, trust, or switching state.
+    fn sync_hotkeys(&mut self) {
+        let wanted = hotkeys::wanted(
+            &self.keymap,
+            self.frontmost.as_ref(),
+            self.started,
+            self.switcher.is_active(),
+        );
+        self.hotkeys.sync(
+            wanted,
+            |c| {
+                if !native::hotkey_register(c.id(), c.keycode, c.modifiers) {
+                    log!(
+                        "[Hotkeys] Couldn't register keycode {} (modifiers {:#x})",
+                        c.keycode,
+                        c.modifiers
+                    );
+                }
+            },
+            |c| native::hotkey_unregister(c.id()),
+        );
+    }
+
+    /// Holds the mouse tap only while a target app (Chrome) is frontmost.
+    fn sync_mouse_tap(&mut self) {
+        let wanted = self.started
+            && self
+                .frontmost
+                .as_ref()
+                .is_some_and(|(bundle_id, _)| middle_click::is_target_app(bundle_id));
+        if wanted == self.mouse_tap {
+            return;
+        }
+        if wanted {
+            self.mouse_tap = native::mouse_tap_start();
+            if !self.mouse_tap {
+                log!("[MiddleClick] Failed to create mouse event tap");
+            }
+        } else {
+            native::mouse_tap_stop();
+            self.mouse_tap = false;
+            // We won't see the mouse-up of a click still in progress.
+            self.mouse = MouseRemap::default();
+        }
+        if debug() {
+            log!("[MiddleClick] mouse tap active: {}", self.mouse_tap);
+        }
+    }
 }
 
 thread_local! {
@@ -66,14 +132,16 @@ fn debug() -> bool {
 // ---- startup ------------------------------------------------------------------
 
 extern "C" fn did_finish_launching() {
+    with_app(|app| app.frontmost = native::frontmost_app());
     reload_config();
     start_when_trusted();
 }
 
-/// Creates the event taps only once the process is already Accessibility-
-/// trusted. An *active* tap made by a trusted process is authorized by
+/// Takes over ⌘Tab, and allows the mouse tap, only once the process is
+/// Accessibility-trusted. Raising windows needs that, so until then macOS's own
+/// ⌘Tab stays. And an *active* tap made by a trusted process is authorized by
 /// Accessibility alone, so macOS does NOT also prompt for Input Monitoring —
-/// creating taps any earlier brings back that second permission dialog.
+/// creating it any earlier brings back that second permission dialog.
 fn start_when_trusted() {
     with_app(|app| {
         if app.started {
@@ -81,7 +149,7 @@ fn start_when_trusted() {
         }
         if native::ax_trusted(false) {
             app.started = true;
-            start_taps();
+            start(app);
             return;
         }
         // Show the one Accessibility prompt (once), then poll until granted.
@@ -94,21 +162,29 @@ fn start_when_trusted() {
     });
 }
 
-fn start_taps() {
-    if native::key_tap_start() {
-        log!("[Switcher] Event tap installed. Hold ⌘ and tap Tab.");
-    } else {
-        log!("[Switcher] Failed to create keyboard event tap — is Accessibility permission granted?");
-    }
+fn start(app: &mut App) {
+    native::native_switcher_disable();
+    app.sync_hotkeys();
+    log!("[Switcher] Took over ⌘Tab. Hold ⌘ and tap Tab.");
     match native::multitouch_start() {
         Some(n) => log!("[MiddleClick] Listening on {n} multitouch device(s)"),
         None => log!("[MiddleClick] Couldn't load MultitouchSupport.framework"),
     }
-    if native::mouse_tap_start() {
-        log!("[MiddleClick] Mouse event tap installed. Three-finger click/tap in Chrome = middle click.");
-    } else {
-        log!("[MiddleClick] Failed to create mouse event tap");
-    }
+    app.sync_mouse_tap();
+}
+
+extern "C" fn app_activated(bundle_id: *const c_char, name: *const c_char) {
+    // SAFETY: ObjC passes strings valid for the duration of the call.
+    let app_id = unsafe { (native::string_from(bundle_id), native::string_from(name)) };
+    with_app(|app| {
+        app.frontmost = Some(app_id);
+        app.sync_hotkeys();
+        app.sync_mouse_tap();
+        if app.started {
+            // Another MacTab quitting (e.g. a dev build) turns it back on.
+            native::native_switcher_disable();
+        }
+    });
 }
 
 // ---- config ---------------------------------------------------------------------
@@ -153,6 +229,7 @@ fn reload_config() {
             }
             log!("[Keymap] Loaded {} binding(s) from {}", bindings.len(), path.display());
             app.keymap.set_bindings(bindings);
+            app.sync_hotkeys();
         }
         if let Some(e) = &error {
             log!("[Keymap] {}: {e}", path.display());
@@ -170,35 +247,80 @@ extern "C" fn open_config() {
     if let Err(e) = config::create_example_if_missing(&path) {
         log!("[Keymap] Couldn't write example config to {}: {e}", path.display());
     }
-    // -t: open in the default text editor rather than whatever claims .toml.
-    if let Err(e) = Command::new("/usr/bin/open")
-        .arg("-t")
-        .arg(&path)
-        .spawn()
-        .and_then(|mut c| c.wait())
-    {
-        log!("[Keymap] Couldn't open {}: {e}", path.display());
-    }
+    // Open with whatever app handles .toml; if nothing does, `open` fails and
+    // we fall back to the default text editor (-t). Off the main thread, as
+    // `open` waits on Launch Services.
+    std::thread::spawn(move || {
+        let open = |args: &[&std::ffi::OsStr]| Command::new("/usr/bin/open").args(args).status();
+        let result = match open(&[path.as_os_str()]) {
+            Ok(status) if status.success() => Ok(status),
+            _ => open(&["-t".as_ref(), path.as_os_str()]),
+        };
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => log!("[Keymap] Couldn't open {}: open exited with {status}", path.display()),
+            Err(e) => log!("[Keymap] Couldn't open {}: {e}", path.display()),
+        }
+    });
 }
 
 // ---- keyboard -------------------------------------------------------------------
 
-extern "C" fn key_event(event: *const KeyEvent) -> bool {
-    // SAFETY: the ObjC tap passes a valid event for the duration of the call.
-    let event = unsafe { &*event };
-    with_app(|app| {
-        // The keymap goes first, so a binding wins over ⌘Tab handling.
-        match app.keymap.handle_key(event, native::frontmost_app) {
-            KeyOutcome::Run(binding) => {
+extern "C" fn hotkey(id: u32, pressed: bool) {
+    with_app(|app| match app.hotkeys.action(id) {
+        Some(Action::Run(index)) if pressed => {
+            if let Some(binding) = app.keymap.get(index) {
                 keymap::run(binding, native::log);
-                return true;
             }
-            KeyOutcome::Swallow => return true,
-            KeyOutcome::Pass => {}
         }
-        app.switcher.handle_key(event, &mut NativePlatform)
-    })
-    .unwrap_or(false)
+        Some(Action::Switch { backward }) => {
+            app.tab_press += 1;
+            if !pressed {
+                return;
+            }
+            let starting = !app.switcher.is_active();
+            app.switcher.tab(backward, &mut NativePlatform);
+            if starting {
+                app.sync_hotkeys(); // adds Esc
+                native::after(Duration::ZERO, poll_command);
+            }
+            // Hotkeys don't auto-repeat, so holding Tab is up to us.
+            if let Some((delay, interval)) = native::key_repeat() {
+                let press = app.tab_press;
+                native::after(delay, move || repeat_tab(press, backward, interval));
+            }
+        }
+        Some(Action::Cancel) if pressed => {
+            app.switcher.cancel(&mut NativePlatform);
+            app.sync_hotkeys();
+        }
+        _ => {}
+    });
+}
+
+/// Commits the switch once ⌘ is up; reschedules itself until switching ends.
+fn poll_command() {
+    with_app(|app| {
+        if !app.switcher.is_active() {
+            return;
+        }
+        if native::command_down() {
+            native::after(COMMAND_POLL, poll_command);
+        } else {
+            app.switcher.commit(&mut NativePlatform);
+            app.sync_hotkeys();
+        }
+    });
+}
+
+/// Moves the selection again while Tab press number `press` is still held.
+fn repeat_tab(press: u64, backward: bool, interval: Duration) {
+    with_app(|app| {
+        if app.tab_press == press && app.switcher.is_active() {
+            app.switcher.tab(backward, &mut NativePlatform);
+            native::after(interval, move || repeat_tab(press, backward, interval));
+        }
+    });
 }
 
 /// The switcher's side effects, over the ObjC layer.
@@ -232,9 +354,9 @@ impl Platform for NativePlatform {
     }
 
     fn raise(&mut self, window: &Window) {
-        // Raising makes synchronous AX calls into the target app. Defer it off
-        // the event-tap callback: a beachballed target must not stall keyboard
-        // input in every app until the system disables the tap.
+        // Raising makes synchronous AX calls into the target app. Defer it so
+        // the hotkey and panel are dealt with first, and because activating an
+        // app can call back into us while the app state is borrowed.
         let (pid, id) = (window.pid, window.id);
         native::after(Duration::ZERO, move || native::raise_window(pid, id));
     }
@@ -310,7 +432,8 @@ extern "C" fn touch_reset() {
 
 static CALLBACKS: native::Callbacks = native::Callbacks {
     did_finish_launching,
-    key_event,
+    hotkey,
+    app_activated,
     mouse_event,
     touch_frame,
     touch_reset,
